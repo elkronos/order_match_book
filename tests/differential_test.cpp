@@ -1,15 +1,23 @@
 // Differential fuzzer: drives MatchingEngine and the naive ReferenceEngine
 // with identical random command streams and requires byte-identical event
 // streams, identical return codes, identical book contents, and a clean
-// structural audit after every single command.
+// structural audit after every single command. A run of at least 1M commands,
+// with at least 1000 per seed, also fails unless it reached every legal state transition and every Reason.
 //
-// usage: ob_differential_test [seeds=300] [ops_per_seed=4000]
+// usage: ob_differential_test [seeds=300] [ops_per_seed=4000] [first_seed=1]
+// (first_seed lets long runs be split across processes)
 
 #include <algorithm>
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
 #include <random>
+#include <set>
 #include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
 
 #include "ob/listeners.hpp"
 #include "ob/matching_engine.hpp"
@@ -34,7 +42,39 @@ std::string describe(const NewOrder& r) {
          (r.post_only ? " post" : "");
 }
 
-bool run_seed(std::uint64_t seed, int ops) {
+// What the event streams have exercised so far, over all seeds.
+struct Coverage {
+  std::set<std::pair<int, int>> orders, sessions;
+  std::set<int> reasons{int(Reason::Ok)};  // a return code, never an event reason
+
+  void add(const Event& e) {
+    if (e.kind == Event::Kind::Order) orders.insert({int(e.from), int(e.to)});
+    if (e.kind == Event::Kind::Session) sessions.insert({int(e.session_from), int(e.session_to)});
+    if (e.kind == Event::Kind::Order || e.kind == Event::Kind::Reject) reasons.insert(int(e.reason));
+  }
+  bool complete() const {
+    bool ok = true;
+    auto check = [&](auto count, const auto& seen, auto as_state) {
+      for (int f = 0; f < int(count); ++f)
+        for (int t = 0; t < int(count); ++t)
+          if (can_transition(as_state(f), as_state(t)) && !seen.count({f, t})) {
+            std::printf("never reached: %s -> %s\n", std::string(to_string(as_state(f))).c_str(),
+                        std::string(to_string(as_state(t))).c_str());
+            ok = false;
+          }
+    };
+    check(kOrderStateCount, orders, [](int i) { return OrderState(i); });
+    check(kSessionStateCount, sessions, [](int i) { return SessionState(i); });
+    for (int r = 0; r <= int(Reason::InvalidTransition); ++r)
+      if (!reasons.count(r)) {
+        std::printf("never reached: %s\n", std::string(to_string(Reason(r))).c_str());
+        ok = false;
+      }
+    return ok;
+  }
+};
+
+bool run_seed(std::uint64_t seed, int ops, Coverage& cov) {
   Rng rng(seed);
   EngineConfig cfg;
   // Narrow ladders force dense crossing; wide ones exercise the multi-layer
@@ -42,11 +82,15 @@ bool run_seed(std::uint64_t seed, int ops) {
   const bool wide = rng.chance(15);
   if (wide) { cfg.min_price = -1000; cfg.max_price = 4000; }  // 3 bitmap layers
   else if (rng.chance(30)) { cfg.min_price = -20; cfg.max_price = 20; }
+  else if (rng.chance(10)) { cfg.max_price = INT64_MAX; cfg.min_price = INT64_MAX - 40; }  // overflow-prone ends
+  else if (rng.chance(10)) { cfg.min_price = INT64_MIN; cfg.max_price = INT64_MIN + 40; }
   else { cfg.min_price = 1; cfg.max_price = 40; }
   const std::uint32_t caps[] = {4, 16, 64, 256};
   cfg.max_orders = caps[rng.below(4)];
   cfg.max_order_qty = rng.chance(50) ? 15 : 1'000'000;
   cfg.market_collar_ticks = rng.chance(50) ? 0 : Price(rng.below(6));
+  // At the ends of Price, mostly use a collar that naive arithmetic would overflow.
+  if ((cfg.max_price == INT64_MAX || cfg.min_price == INT64_MIN) && rng.chance(75)) cfg.market_collar_ticks = 1 << 24;
   cfg.hash_seed = seed;
   const OrderId id_space = cfg.max_orders * 3 + 5;
   const Price span = cfg.max_price - cfg.min_price;
@@ -57,11 +101,15 @@ bool run_seed(std::uint64_t seed, int ops) {
 
   auto rand_owner = [&] { return rng.chance(60) ? OwnerId(0) : OwnerId(1 + rng.below(3)); };
   auto rand_price = [&] {
-    if (rng.chance(3)) return rng.chance(50) ? cfg.min_price - 1 : cfg.max_price + 1;
+    if (rng.chance(3)) {  // just outside the ladder, if that is representable
+      const bool below = cfg.max_price == INT64_MAX || (cfg.min_price != INT64_MIN && rng.chance(50));
+      return below ? cfg.min_price - 1 : cfg.max_price + 1;
+    }
     if (wide) {  // clusters around a few anchors spread over the ladder, plus outliers
       if (rng.chance(5)) return rng.between(cfg.min_price, cfg.max_price);
       static constexpr Price anchors[] = {-990, 100, 2000, 3990};
-      return std::clamp(anchors[rng.below(4)] + rng.between(-12, 12), cfg.min_price, cfg.max_price);
+      const Price anchor = anchors[rng.below(4)];  // sequenced: seeds must replay identically on every compiler
+      return std::clamp(anchor + rng.between(-12, 12), cfg.min_price, cfg.max_price);
     }
     return cfg.min_price + span / 4 + rng.between(0, span / 2);
   };
@@ -73,8 +121,8 @@ bool run_seed(std::uint64_t seed, int ops) {
     const auto roll = rng.below(100);
     if (roll < 3) {
       static constexpr SessionState targets[] = {SessionState::Open, SessionState::Open, SessionState::Closed,
-                                                 SessionState::PreOpen, SessionState::Halted};
-      const SessionState to = targets[rng.below(5)];
+                                                 SessionState::PreOpen, SessionState::Halted, SessionState(33)};
+      const SessionState to = targets[rng.below(6)];
       what = "session -> " + std::string(to_string(to));
       re = eng.set_session(to);
       rr = ref.set_session(to);
@@ -89,6 +137,14 @@ bool run_seed(std::uint64_t seed, int ops) {
       r.qty = rng.chance(2) ? 0 : 1 + rng.below(20);
       r.owner = rand_owner();
       r.post_only = rng.chance(10);
+      if (rng.chance(1)) {  // undecodable enum bytes
+        const auto bad = std::uint8_t(4 + rng.below(252));
+        switch (rng.below(3)) {
+          case 0: r.side = Side(bad); break;
+          case 1: r.type = OrderType(bad); break;
+          default: r.tif = TimeInForce(bad); break;
+        }
+      }
       what = describe(r);
       re = eng.submit(r);
       rr = ref.submit(r);
@@ -122,6 +178,7 @@ bool run_seed(std::uint64_t seed, int ops) {
     if (el.events.size() != rl.events.size()) return fail("event count differs");
     for (std::size_t i = compared; i < el.events.size(); ++i)
       if (!(el.events[i] == rl.events[i])) return fail("event #" + std::to_string(i) + " differs");
+    for (std::size_t i = compared; i < el.events.size(); ++i) cov.add(el.events[i]);
     compared = el.events.size();
 
     // The structural audit is O(ladder width): every command on narrow
@@ -149,14 +206,32 @@ bool run_seed(std::uint64_t seed, int ops) {
 
 }  // namespace
 
+// Positive integer argument, or 0 if malformed (so "4k" is not read as 4).
+int positive_arg(const char* s) {
+  int v = 0;
+  const char* end = s + std::strlen(s);
+  const auto [ptr, ec] = std::from_chars(s, end, v);
+  return ec == std::errc{} && ptr == end && v > 0 ? v : 0;
+}
+
 int main(int argc, char** argv) {
-  const int seeds = argc > 1 ? std::atoi(argv[1]) : 300;
-  const int ops = argc > 2 ? std::atoi(argv[2]) : 4000;
-  for (int s = 1; s <= seeds; ++s) {
-    if (!run_seed(std::uint64_t(s), ops)) {
+  const int seeds = argc > 1 ? positive_arg(argv[1]) : 300;
+  const int ops = argc > 2 ? positive_arg(argv[2]) : 4000;
+  const int first = argc > 3 ? positive_arg(argv[3]) : 1;
+  if (seeds <= 0 || ops <= 0 || first <= 0) {  // never report success for a run that tested nothing
+    std::fprintf(stderr, "usage: ob_differential_test [seeds=300] [ops_per_seed=4000] [first_seed=1]\n");
+    return 2;
+  }
+  Coverage cov;
+  for (int s = 0; s < seeds; ++s) {
+    if (!run_seed(std::uint64_t(first) + std::uint64_t(s), ops, cov)) {
       std::printf("FAILED\n");
       return 1;
     }
+  }
+  if (ops >= 1000 && (long long)seeds * ops >= 1'000'000 && !cov.complete()) {
+    std::printf("FAILED: incomplete coverage\n");
+    return 1;
   }
   std::printf("differential test passed: %d seeds x %d ops = %lld commands, engine == reference\n", seeds, ops,
               (long long)seeds * ops);

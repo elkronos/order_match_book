@@ -11,10 +11,16 @@
 //   book [levels]
 //   # comment
 
+#include <charconv>
+#include <cstdint>
 #include <cstdio>
 #include <iostream>
 #include <sstream>
+#include <stdexcept>
 #include <string>
+#include <system_error>
+#include <utility>
+#include <vector>
 
 #include "ob/listeners.hpp"
 #include "ob/matching_engine.hpp"
@@ -35,11 +41,42 @@ struct PrintingListener {
   void on_session(SessionState f, SessionState t) { rec.on_session(f, t); }
 };
 
+// Whole-token integer parse. istream >> and stoul would wrap negative ids and
+// quantities, truncate owners to 32 bits (acting for a different owner) and
+// ignore trailing garbage.
+template <class T>
+T parse_int(const std::string& tok, const char* what) {
+  T v{};
+  const char* end = tok.data() + tok.size();
+  const auto [ptr, ec] = std::from_chars(tok.data(), end, v);
+  if (ec != std::errc{} || ptr != end) throw std::invalid_argument("bad " + std::string(what) + " '" + tok + "'");
+  return v;
+}
+
+template <class T>
+T next_int(std::istringstream& in, const char* what) {
+  std::string tok;
+  if (!(in >> tok)) throw std::invalid_argument("missing " + std::string(what));
+  return parse_int<T>(tok, what);
+}
+
+bool parse_owner_flag(const std::string& tok, OwnerId& out) {
+  if (tok.rfind("owner=", 0) != 0) return false;
+  out = parse_int<OwnerId>(tok.substr(6), "owner");
+  return true;
+}
+
+void expect_end(std::istringstream& in) {
+  std::string tok;
+  if (in >> tok) throw std::invalid_argument("unexpected '" + tok + "'");
+}
+
 OwnerId parse_owner(std::istringstream& in) {
   std::string tok;
-  if (!(in >> tok)) return 0;
-  if (tok.rfind("owner=", 0) != 0) throw std::invalid_argument("unknown flag '" + tok + "'");
-  return OwnerId(std::stoul(tok.substr(6)));
+  OwnerId owner = 0;
+  if (in >> tok && !parse_owner_flag(tok, owner)) throw std::invalid_argument("unknown flag '" + tok + "'");
+  expect_end(in);
+  return owner;
 }
 
 bool parse_session(const std::string& s, SessionState& out) {
@@ -53,14 +90,19 @@ bool parse_session(const std::string& s, SessionState& out) {
 
 void parse_flags(std::istringstream& in, NewOrder& r) {
   std::string tok;
+  bool have_tif = false, have_owner = false;
+  auto once = [&](bool& seen) {
+    if (std::exchange(seen, true)) throw std::invalid_argument("conflicting flag '" + tok + "'");
+  };
   while (in >> tok) {
+    if (tok == "gtc" || tok == "day" || tok == "ioc" || tok == "fok") once(have_tif);
+    if (tok.rfind("owner=", 0) == 0) once(have_owner);
     if (tok == "gtc") r.tif = TimeInForce::GTC;
     else if (tok == "day") r.tif = TimeInForce::Day;
     else if (tok == "ioc") r.tif = TimeInForce::IOC;
     else if (tok == "fok") r.tif = TimeInForce::FOK;
     else if (tok == "post") r.post_only = true;
-    else if (tok.rfind("owner=", 0) == 0) r.owner = OwnerId(std::stoul(tok.substr(6)));
-    else throw std::invalid_argument("unknown flag '" + tok + "'");
+    else if (!parse_owner_flag(tok, r.owner)) throw std::invalid_argument("unknown flag '" + tok + "'");
   }
 }
 
@@ -87,8 +129,9 @@ int main() {
   MatchingEngine<PrintingListener> eng(EngineConfig{1, 1'000'000, 1u << 16}, l);
   std::string line;
   while (std::getline(std::cin, line)) {
-    if (line.empty() || line[0] == '#') {
-      if (!line.empty()) std::printf("%s\n", line.c_str());
+    const std::size_t start = line.find_first_not_of(" \t\r");
+    if (start == std::string::npos || line[start] == '#') {
+      if (start != std::string::npos) std::printf("%s\n", line.c_str());
       continue;
     }
     std::printf("> %s\n", line.c_str());
@@ -100,11 +143,14 @@ int main() {
         std::string s;
         SessionState st;
         if (!(in >> s) || !parse_session(s, st)) throw std::invalid_argument("bad session");
+        expect_end(in);
         eng.set_session(st);
       } else if (cmd == "buy" || cmd == "sell") {
         NewOrder r;
         r.side = cmd == "buy" ? Side::Buy : Side::Sell;
-        if (!(in >> r.id >> r.qty >> r.price)) throw std::invalid_argument("usage: buy|sell id qty price");
+        r.id = next_int<OrderId>(in, "id");
+        r.qty = next_int<Qty>(in, "qty");
+        r.price = next_int<Price>(in, "price");
         parse_flags(in, r);
         eng.submit(r);
       } else if (cmd == "mbuy" || cmd == "msell") {
@@ -112,22 +158,22 @@ int main() {
         r.side = cmd == "mbuy" ? Side::Buy : Side::Sell;
         r.type = OrderType::Market;
         r.tif = TimeInForce::IOC;
-        if (!(in >> r.id >> r.qty)) throw std::invalid_argument("usage: mbuy|msell id qty");
+        r.id = next_int<OrderId>(in, "id");
+        r.qty = next_int<Qty>(in, "qty");
         parse_flags(in, r);
         eng.submit(r);
       } else if (cmd == "cancel") {
-        OrderId id;
-        if (!(in >> id)) throw std::invalid_argument("usage: cancel id [owner=N]");
+        const auto id = next_int<OrderId>(in, "id");
         eng.cancel(id, parse_owner(in));
       } else if (cmd == "modify") {
-        OrderId id;
-        Price p;
-        Qty q;
-        if (!(in >> id >> p >> q)) throw std::invalid_argument("usage: modify id price total_qty [owner=N]");
+        const auto id = next_int<OrderId>(in, "id");
+        const auto p = next_int<Price>(in, "price");
+        const auto q = next_int<Qty>(in, "total_qty");
         eng.modify(id, p, q, parse_owner(in));
       } else if (cmd == "book") {
         std::size_t depth = 10;
-        in >> depth;
+        if (std::string tok; in >> tok) depth = parse_int<std::size_t>(tok, "levels");
+        expect_end(in);
         print_book(eng, depth);
       } else {
         throw std::invalid_argument("unknown command '" + cmd + "'");
