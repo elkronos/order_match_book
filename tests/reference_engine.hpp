@@ -8,6 +8,7 @@
 // optimised engine implements the spec.
 
 #include <algorithm>
+#include <cstdint>
 #include <cstdlib>
 #include <optional>
 #include <vector>
@@ -41,12 +42,11 @@ class ReferenceEngine {
     else if (o.id == 0) why = Reason::InvalidId;
     else if (o.leaves == 0 || o.leaves > cfg_.max_order_qty) why = Reason::InvalidQty;
     else if (o.type == OrderType::Limit && !in_range(o.price)) why = Reason::InvalidPrice;
+    else if (int(o.side) > 1 || int(o.type) > 1 || int(o.tif) > 3) why = Reason::InvalidFlags;
     else if (o.post_only && imm) why = Reason::InvalidFlags;
     else if (session_ == SessionState::PreOpen && imm) why = Reason::NotAllowedInAuction;
     else if (find(o.id, o.owner) >= 0) why = Reason::DuplicateId;
-    else if (!imm && book_.size() >= cfg_.max_orders &&
-             !(session_ == SessionState::Open && fillable(o, o.price)))
-      why = Reason::BookFull;
+    else if (!imm && book_after(o) > cfg_.max_orders) why = Reason::BookFull;
     else if (o.post_only && session_ == SessionState::Open && would_cross(o.side, o.price))
       why = Reason::PostOnlyWouldCross;
     if (why != Reason::Ok) {
@@ -77,7 +77,7 @@ class ReferenceEngine {
     else if (i < 0) why = Reason::UnknownOrder;
     else if (total == 0 || total > cfg_.max_order_qty) why = Reason::InvalidQty;
     else if (!in_range(np)) why = Reason::InvalidPrice;
-    else if (at(i).post_only && session_ == SessionState::Open && would_cross(at(i).side, np))
+    else if (total > at(i).cum && at(i).post_only && session_ == SessionState::Open && would_cross(at(i).side, np))
       why = Reason::PostOnlyWouldCross;
     if (why != Reason::Ok) {
       l_.on_reject(id, owner, Command::Modify, why);
@@ -185,6 +185,22 @@ class ReferenceEngine {
     last_ = px;
   }
 
+  // Number of resting orders once `t` has been worked, by explicit simulation.
+  std::size_t book_after(const Order& t) const {
+    if (session_ != SessionState::Open) return book_.size() + 1;
+    std::size_t resting = book_.size();
+    Qty need = t.leaves;
+    for (const Order& m : side_in_priority(opposite(t.side))) {
+      if (!crosses(t.side, m.price, t.price)) break;
+      if (t.owner != 0 && m.owner == t.owner) return resting;  // STP cancels the rest
+      if (m.leaves > need) return resting;                     // partial fill of m
+      need -= m.leaves;
+      --resting;
+      if (need == 0) return resting;
+    }
+    return resting + 1;
+  }
+
   // Simulates matching without side effects.
   bool fillable(const Order& t, Price limit) const {
     Qty need = t.leaves;
@@ -202,8 +218,11 @@ class ReferenceEngine {
     const bool buy = o.side == Side::Buy;
     const auto touch = best_px(opposite(o.side));
     if (cfg_.market_collar_ticks == 0 || !touch) return buy ? cfg_.max_price : cfg_.min_price;
-    return buy ? std::min(cfg_.max_price, *touch + cfg_.market_collar_ticks)
-               : std::max(cfg_.min_price, *touch - cfg_.market_collar_ticks);
+    // Step tick by tick: slow, but cannot overflow.
+    Price limit = *touch;
+    for (Price n = 0; n < cfg_.market_collar_ticks && limit != (buy ? cfg_.max_price : cfg_.min_price); ++n)
+      limit += buy ? 1 : -1;
+    return limit;
   }
 
   void work(Order& o) {
@@ -249,7 +268,7 @@ class ReferenceEngine {
     bool found = false;
     Qty best_exec = 0, best_imb = 0;
     Price best_dist = 0, px = 0;
-    for (Price p = *ba; p <= *bb; ++p) {
+    for (Price p = *ba;; ++p) {
       Qty bv = 0, av = 0;
       for (const Resting& r : book_) {
         if (r.o.side == Side::Buy && r.o.price >= p) bv += r.o.leaves;
@@ -266,6 +285,7 @@ class ReferenceEngine {
         best_dist = dist;
         px = p;
       }
+      if (p == *bb) break;  // not a loop condition: ++p could overflow at INT64_MAX
     }
     for (Qty rem = best_exec; rem > 0;) {
       const long bi = best_of(Side::Buy), ai = best_of(Side::Sell);

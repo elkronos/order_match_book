@@ -61,22 +61,27 @@ struct Event {
     using ob::to_string;
     switch (kind) {
       case Kind::Order:
-        return "ORDER   id=" + to_string(id) + (owner ? "/" + to_string(owner) : "") + " " + std::string(to_string(from)) + " -> " +
+        return "ORDER   id=" + key(id, owner) + " " + std::string(to_string(from)) + " -> " +
                std::string(to_string(to)) + " (" + std::string(to_string(reason)) +
                ") px=" + to_string(price) + " leaves=" + to_string(leaves) + " cum=" + to_string(cum);
       case Kind::Trade:
-        return "TRADE   #" + to_string(trade.seq) + " buy=" + to_string(trade.buy_id) +
-               " sell=" + to_string(trade.sell_id) + " px=" + to_string(trade.price) +
+        return "TRADE   #" + to_string(trade.seq) + " buy=" + key(trade.buy_id, trade.buy_owner) +
+               " sell=" + key(trade.sell_id, trade.sell_owner) + " px=" + to_string(trade.price) +
                " qty=" + to_string(trade.qty) + " aggressor=" + std::string(to_string(trade.aggressor));
       case Kind::Reject:
-        return "REJECT  " + std::string(to_string(command)) + " id=" + to_string(id) +
-               (owner ? "/" + to_string(owner) : "") + " (" +
+        return "REJECT  " + std::string(to_string(command)) + " id=" + key(id, owner) + " (" +
                std::string(to_string(reason)) + ")";
       case Kind::Session:
         return "SESSION " + std::string(to_string(session_from)) + " -> " +
                std::string(to_string(session_to));
     }
     return "?";
+  }
+
+ private:
+  // "id" or "id/owner": ids are only unique per owner.
+  static std::string key(OrderId id, OwnerId owner) {
+    return std::to_string(id) + (owner ? "/" + std::to_string(owner) : "");
   }
 };
 

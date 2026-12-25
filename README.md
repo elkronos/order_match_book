@@ -42,11 +42,17 @@ cmake -S . -B build -DCMAKE_BUILD_TYPE=Release && cmake --build build -j
 
 Sanitizer build: `cmake -S . -B build-asan -DOB_SANITIZE=ON -DCMAKE_BUILD_TYPE=Debug`.
 
+To use the engine from another CMake project, `add_subdirectory` this one and
+link `orderbook::orderbook`. That adds only the include path and the C++20
+requirement: warning and `-march=native` flags stay on this repo's own
+programs, which are built only when it is the top-level project
+(`OB_BUILD_DEV`).
+
 ## Configuration
 
 | `EngineConfig` field  | Default   | Meaning |
 |-----------------------|-----------|---------|
-| `min_price`, `max_price` | 1, 1 000 000 | Valid limit prices in ticks (may be negative). Span ≤ 2²⁴. |
+| `min_price`, `max_price` | 1, 1 000 000 | Valid limit prices in ticks (may be negative). At most 2²⁴ levels. |
 | `max_orders`          | 2²⁰       | Maximum simultaneously **resting** orders. |
 | `max_order_qty`       | 10⁹       | Per-order cap. `max_orders × max_order_qty < 2⁶³` is enforced, so no quantity sum can overflow. |
 | `market_collar_ticks` | 0 (off)   | A market order may trade at most this far through the opposite touch it sees on arrival. |
@@ -123,8 +129,9 @@ Closed` can only reach `Open` again through another auction.
   its order is terminal; keeping ids unique for the day is the client's job
   (as with FIX `ClOrdID`).
 * **Post-only:** rejected (`PostOnlyWouldCross`) if it would take liquidity,
-  both on entry and on modify. Post-only with IOC/FOK/market is
-  `InvalidFlags`.
+  both on entry and on modify. A modify to `new_qty ≤ cum` takes nothing, so
+  it completes the order even at a crossing price. Post-only with
+  IOC/FOK/market is `InvalidFlags`.
 * **FOK:** pre-checked against available liquidity at acceptable prices,
   honouring self-trade prevention. If it can't fill completely it goes
   `Active → Cancelled (FokUnfillable)` with no trades.
@@ -135,7 +142,9 @@ Closed` can only reach `Open` again through another auction.
   cross at the uncross price.
 * **Modify = cancel/replace with FIX semantics:** the new quantity is the
   *total* order quantity, so open quantity becomes `new_qty − cum`. If
-  `new_qty ≤ cum` the order is done (`Cancelled`, reason `Replaced`). This
+  `new_qty ≤ cum` the order is done (`Cancelled`, reason `Replaced`), provided
+  the request itself is valid: a zero quantity or a price outside the ladder is
+  rejected and leaves the order as it was. This
   makes size reductions safe when fills race the request. Shrinking open
   quantity at the same price keeps time priority. Any price change or size
   increase re-queues the order and, in `Open`, lets it trade as an aggressor.
@@ -150,11 +159,13 @@ Closed` can only reach `Open` again through another auction.
   `Aggressor::None`. Post-only orders entered in PreOpen can trade in the
   auction.
 * **Validation order** (first failure wins): session → `InvalidId` (0) →
-  `InvalidQty` (0 or > `max_order_qty`) → `InvalidPrice` → `InvalidFlags` →
+  `InvalidQty` (0 or > `max_order_qty`) → `InvalidPrice` → `InvalidFlags`
+  (post-only on an immediate order, or an undefined side/type/TIF value) →
   `NotAllowedInAuction` → `DuplicateId` (same owner, live orders only) →
   `BookFull` → `PostOnlyWouldCross`. `BookFull` applies only to an order that
-  would actually rest. IOC/FOK/market orders, and limit orders certain to fill
-  completely, are accepted on a full book, so liquidity can always be taken.
+  needs a free slot. IOC/FOK/market orders never do, and in `Open` neither does
+  a crossing limit order: it fills, is stopped by STP, or rests in a slot freed
+  by an order it consumed. So liquidity can always be taken.
 
 ## Listener contract
 
@@ -210,21 +221,29 @@ hypervisor preemption.
 |-----------------|--------|-------|
 | Crafted order ids collide in the id index (multiplicative hash is invertible) | 20k adds 450× slower; cancels ~30 µs each | keyed murmur3 hash; crafted ids behave like random ones |
 | Quantities near 2⁶⁴ wrap level totals (book opens crossed, FOK misjudged) | silent corruption | `max_order_qty`, with the overflow bound checked at construction |
-| Full book rejects liquidity-*taking* orders, so it can never drain | deadlock | only orders that would rest are refused |
-| FOK from an owner walks every resting order, repeatably | 68 ms per FOK (1M orders) | level-total pass first: 5 µs |
+| Full book rejects liquidity-*taking* orders, so it can never drain | deadlock | only orders that would need a free slot are refused, decided in O(1) |
+| FOK from an owner walks every resting order, repeatably | 68 ms per FOK (1M orders) | level-total pass first: 5 µs when liquidity is short (see below for the remaining case) |
 | Sparse wide ladder makes best-price recovery a linear scan | 2.4 µs per op at 2²⁴ ticks | hierarchical bitmap: 41 ns |
 | `{INT64_MIN, INT64_MAX}` config / 2²⁸-tick ladder | signed-overflow UB / 16 GiB allocation | rejected at construction |
 | Any client can cancel or modify any order and probe others' ids | allowed | ids scoped per owner |
 | Modify quantity meaning "new leaves" over-exposes during in-flight fills | 100 − 60 filled → modify 80 ⇒ 140 exposure | FIX total-quantity semantics |
 | Market order sweeps the whole ladder | no protection | optional `market_collar_ticks` |
+| Undefined `OrderType`/`Side`/`TimeInForce` value (e.g. a raw wire byte) | skips the price check: out-of-bounds write | `InvalidFlags` |
+| Undefined `SessionState` value | wrapped shift aliases a legal target; engine stuck in state 33 | `InvalidTransition` |
+| Market collar on a ladder near ±2⁶³ | signed overflow; fillable orders cancelled | distances compared, never prices |
 | Listener re-enters the engine or throws | silent corruption | abort / terminate (fail-stop) |
 
-A rejected FOK still costs O(occupied price levels within its limit). Per-owner
-order limits and limit-price bands are left to the gateway's risk checks.
+**Known limitation.** A rejected FOK costs O(occupied price levels within its
+limit) when liquidity is short. When liquidity is sufficient but one of the
+owner's own orders sits in the way, it costs O(orders queued ahead of that
+order). That case consumes nothing and is repeatable: with 1M orders resting it
+takes about 5 ms, and over 100 ms once pool memory is fragmented. Rate-limit
+FOKs, or cap resting orders, upstream. Per-owner order limits and limit-price
+bands are likewise left to the gateway's risk checks.
 
 ## Verification
 
-* **Unit tests** (`tests/unit_tests.cpp`, 38 cases): every order type and
+* **Unit tests** (`tests/unit_tests.cpp`, 45 cases): every order type and
   TIF, priority, STP, modify semantics, owner scoping, collars, validation,
   config overflow guards, session gating, auction pricing (including prices
   between levels and the last-trade reference), Day expiry, a fork-based
@@ -235,11 +254,13 @@ order limits and limit-price bands are left to the gateway's risk checks.
   uses a flat vector and linear scans, and its auction is a brute-force
   search over every integer price. After **every** command the fuzzer
   requires identical return codes, identical event streams and identical book
-  contents in priority order, plus a `check_invariants()` structural audit.
+  contents in priority order, plus a `check_invariants()` structural audit
+  (every 32nd command on wide ladders, where it is slow).
   The random streams include invalid input, tiny pools, low quantity caps,
-  negative and wide (3-layer bitmap) ladders, collars, cross-owner commands
-  and random session transitions. The default run is 1.2M commands and
-  reaches every legal state transition and every reject reason.
+  negative, wide (3-layer bitmap) and near-±2⁶³ ladders, undefined enum
+  values, collars, cross-owner commands and random session transitions. The
+  default run is 1.2M commands and fails unless it reaches every legal state
+  transition and every reject reason.
 * **Mutation-tested:** 20 hand-planted bugs across the engine, index and
   bitmap are all caught.
 * The test suite is clean under ASan + UBSan.

@@ -44,6 +44,11 @@ enum class Reason : std::uint8_t {
   InvalidTransition,
 };
 
+// Requests may be decoded from raw bytes, so enum fields can hold any value.
+constexpr bool is_valid(Side s) noexcept { return s <= Side::Sell; }
+constexpr bool is_valid(OrderType t) noexcept { return t <= OrderType::Market; }
+constexpr bool is_valid(TimeInForce t) noexcept { return t <= TimeInForce::FOK; }
+
 constexpr Side opposite(Side s) noexcept { return s == Side::Buy ? Side::Sell : Side::Buy; }
 
 constexpr std::string_view to_string(Side s) noexcept { return s == Side::Buy ? "Buy" : "Sell"; }

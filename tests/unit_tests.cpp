@@ -273,6 +273,20 @@ TEST(cancel_and_unknown_cancel) {
   CHECK(f.ok());
 }
 
+TEST(cancel_while_iterating_a_level) {
+  // Regression: iteration followed a released order into the pool's free list.
+  Fx f;
+  for (OrderId id = 1; id <= 3; ++id) f.eng.submit(limit_order(id, Buy, 100, 1));
+  std::vector<OrderId> seen;
+  f.eng.for_each_order_at(Buy, 100, [&](const Order& o) {
+    seen.push_back(o.id);
+    f.eng.cancel(o.id);
+  });
+  CHECK(seen == std::vector<OrderId>({1, 2, 3}));
+  CHECK_EQ(f.eng.resting_orders(), std::size_t(0));
+  CHECK(f.ok());
+}
+
 TEST(modify_reduce_keeps_priority) {
   Fx f;
   f.eng.submit(limit_order(1, Buy, 100, 10));
@@ -322,6 +336,21 @@ TEST(modify_quantity_is_total_order_size) {
   CHECK(f.ok());
 }
 
+TEST(modify_below_filled_completes_post_only_order) {
+  // Regression: new_qty <= cum takes no liquidity whatever the price, but a
+  // crossing price used to reject it and leave the order live.
+  Fx f;
+  f.eng.submit(limit_order(1, Buy, 100, 10, TimeInForce::GTC, 0, true));
+  f.eng.submit(limit_order(2, Sell, 100, 6));
+  f.eng.submit(limit_order(3, Sell, 105, 5));
+  CHECK_EQ(f.eng.modify(1, 105, 7), Reason::PostOnlyWouldCross);
+  CHECK_EQ(f.eng.modify(1, 105, 6), Reason::Ok);
+  CHECK_EQ(f.final_state(1), S::Cancelled);
+  CHECK_EQ(f.last_reason(1), Reason::Replaced);
+  CHECK_EQ(f.trades().size(), std::size_t(1));
+  CHECK(f.ok());
+}
+
 TEST(order_ids_are_scoped_per_owner) {
   Fx f;
   CHECK_EQ(f.eng.submit(limit_order(5, Buy, 100, 1, TimeInForce::GTC, 1)), Reason::Ok);
@@ -348,6 +377,23 @@ TEST(market_collar_limits_sweep) {
   CHECK_EQ(f.last_reason(1), Reason::IocRemainder);
   CHECK_EQ(f.eng.best_ask(), std::optional<Price>(103));
   CHECK(f.ok());
+}
+
+TEST(market_collar_does_not_overflow_at_price_limits) {
+  // Regression: touch +/- collar wrapped, so the market order never traded.
+  EngineConfig c = cfg(INT64_MAX - 10, INT64_MAX, 8);
+  c.market_collar_ticks = 100;
+  Fx hi(c);
+  hi.eng.submit(limit_order(1, Sell, INT64_MAX - 5, 1));
+  hi.eng.submit(market_order(2, Buy, 1));
+  CHECK_EQ(hi.final_state(2), S::Filled);
+  c.min_price = INT64_MIN;
+  c.max_price = INT64_MIN + 10;
+  Fx lo(c);
+  lo.eng.submit(limit_order(1, Buy, INT64_MIN + 5, 1));
+  lo.eng.submit(market_order(2, Sell, 1));
+  CHECK_EQ(lo.final_state(2), S::Filled);
+  CHECK(hi.ok() && lo.ok());
 }
 
 TEST(modify_rejections) {
@@ -386,20 +432,53 @@ TEST(new_order_validation) {
   CHECK(f.ok());
 }
 
+TEST(out_of_range_enums_are_rejected) {
+  // Regression: an unknown OrderType skipped the price check and indexed the
+  // ladder out of bounds; an unknown TIF rested forever; SessionState(33)
+  // aliased PreOpen through a wrapped shift.
+  Fx f(cfg(1, 1000, 8));
+  NewOrder r = limit_order(1, Buy, 5'000'000, 1);
+  r.type = OrderType(2);
+  CHECK_EQ(f.eng.submit(r), Reason::InvalidFlags);
+  CHECK_EQ(f.eng.submit(limit_order(1, Side(2), 100, 1)), Reason::InvalidFlags);
+  CHECK_EQ(f.eng.submit(limit_order(1, Buy, 100, 1, TimeInForce(4))), Reason::InvalidFlags);
+  CHECK_EQ(f.eng.submit(market_order(1, Buy, 1, TimeInForce(255))), Reason::InvalidFlags);
+  CHECK_EQ(f.eng.resting_orders(), std::size_t(0));
+  f.eng.set_session(SessionState::Closed);
+  for (int s : {4, 7, 8, 32, 33, 255}) CHECK_EQ(f.eng.set_session(SessionState(s)), Reason::InvalidTransition);
+  CHECK_EQ(f.eng.session(), SessionState::Closed);
+  CHECK(f.ok());
+}
+
 TEST(full_book_still_accepts_liquidity_taking_orders) {
   // Regression: a full pool used to reject IOC/market orders too, so nothing
   // but cancels could ever drain the book.
   Fx f(cfg(1, 1000, 2));
   f.eng.submit(limit_order(1, Sell, 100, 5));
   f.eng.submit(limit_order(2, Sell, 101, 5));
-  CHECK_EQ(f.eng.submit(limit_order(3, Buy, 100, 6)), Reason::BookFull);  // would rest
-  CHECK_EQ(f.eng.submit(limit_order(3, Buy, 100, 1)), Reason::Ok);        // certain to fill fully
+  CHECK_EQ(f.eng.submit(limit_order(3, Buy, 99, 1)), Reason::BookFull);  // would rest, frees nothing
+  CHECK_EQ(f.eng.submit(limit_order(3, Buy, 100, 1)), Reason::Ok);
   CHECK_EQ(f.eng.submit(market_order(4, Buy, 4)), Reason::Ok);
   CHECK_EQ(f.final_state(4), S::Filled);
   CHECK_EQ(f.eng.submit(limit_order(5, Buy, 101, 2, TimeInForce::IOC)), Reason::Ok);
   CHECK_EQ(f.eng.submit(limit_order(6, Buy, 101, 3, TimeInForce::FOK)), Reason::Ok);
   CHECK_EQ(f.final_state(6), S::Filled);
   CHECK_EQ(f.eng.resting_orders(), std::size_t(0));
+  CHECK(f.ok());
+}
+
+TEST(crossing_limit_on_full_book_reuses_the_slot_it_frees) {
+  // Regression: refused with BookFull although consuming order 1 frees a slot.
+  Fx f(cfg(1, 1000, 2));
+  f.eng.submit(limit_order(1, Sell, 100, 5));
+  f.eng.submit(limit_order(2, Sell, 101, 5, TimeInForce::GTC, 7));
+  CHECK_EQ(f.eng.submit(limit_order(3, Buy, 100, 5, TimeInForce::GTC, 0, true)), Reason::PostOnlyWouldCross);
+  CHECK_EQ(f.eng.submit(limit_order(3, Buy, 100, 6)), Reason::Ok);
+  CHECK_EQ(f.eng.level_qty(Buy, 100), Qty(1));
+  CHECK_EQ(f.eng.resting_orders(), std::size_t(2));
+  // Stopped by its own resting order without trading: never rests, so no slot needed.
+  CHECK_EQ(f.eng.submit(limit_order(4, Buy, 101, 1, TimeInForce::GTC, 7)), Reason::Ok);
+  CHECK_EQ(f.last_reason(4), Reason::SelfTradePrevented);
   CHECK(f.ok());
 }
 
@@ -429,6 +508,11 @@ TEST(config_rejects_overflow_prone_settings) {
   c.max_orders = 1u << 20;
   c.max_order_qty = Qty{1} << 50;  // 2^70 worst-case level total
   CHECK(throws(c));
+  c = cfg(1, 100, 8);
+  c.max_order_qty = Qty{1} << 60;  // exactly 2^63: the bound is strict
+  CHECK(throws(c));
+  --c.max_order_qty;
+  CHECK(!throws(c));
   c = EngineConfig{};
   c.max_price = c.min_price + (1 << 24);
   CHECK(throws(c));
@@ -518,6 +602,15 @@ TEST(preopen_book_may_cross_without_trading) {
   CHECK(f.ok());
 }
 
+TEST(preopen_full_book_refuses_crossing_orders) {
+  // Nothing matches in PreOpen, so a crossing order frees no slot.
+  Fx f(cfg(1, 1000, 1), false);
+  f.eng.set_session(SessionState::PreOpen);
+  f.eng.submit(limit_order(1, Sell, 100, 5));
+  CHECK_EQ(f.eng.submit(limit_order(2, Buy, 105, 5)), Reason::BookFull);
+  CHECK(f.ok());
+}
+
 TEST(opening_auction_uncross) {
   Fx f(cfg(1, 1000, 64), false);
   f.eng.set_session(SessionState::PreOpen);
@@ -602,6 +695,16 @@ TEST(close_expires_day_orders_keeps_gtc) {
   CHECK_EQ(f.eng.resting_orders(), std::size_t(1));
   CHECK_EQ(f.eng.cancel(2), Reason::Ok);  // cancel allowed while closed
   CHECK(f.ok());
+}
+
+TEST(trade_text_identifies_both_owners) {
+  Fx f;
+  f.eng.submit(limit_order(5, Buy, 100, 1, TimeInForce::GTC, 1));
+  f.eng.submit(limit_order(5, Sell, 100, 1, TimeInForce::GTC, 2));
+  std::string text;
+  for (const Event& e : f.rec.events)
+    if (e.kind == Event::Kind::Trade) text = e.to_string();
+  CHECK(text.find("buy=5/1 sell=5/2") != std::string::npos);
 }
 
 // ---------------------------------------------------- internal structures

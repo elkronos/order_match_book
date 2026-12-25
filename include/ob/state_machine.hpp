@@ -86,8 +86,11 @@ inline constexpr std::array<std::uint8_t, kSessionStateCount> kSessionTransition
 constexpr bool can_transition(OrderState from, OrderState to) noexcept {
   return (kOrderTransitions[std::size_t(from)] & detail::bit(to)) != 0;
 }
+// `to` comes straight from the caller, so an out-of-range value must be refused
+// here: shifting by it would be undefined (and on x86 would alias a valid state).
 constexpr bool can_transition(SessionState from, SessionState to) noexcept {
-  return (kSessionTransitions[std::size_t(from)] & detail::bit(to)) != 0;
+  return std::size_t(to) < kSessionStateCount &&
+         (kSessionTransitions[std::size_t(from)] & detail::bit(to)) != 0;
 }
 constexpr bool is_terminal(OrderState s) noexcept { return kOrderTransitions[std::size_t(s)] == 0; }
 

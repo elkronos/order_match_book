@@ -7,8 +7,10 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <random>
 #include <vector>
 
@@ -135,7 +137,12 @@ EngineConfig bench_config() {
 }  // namespace
 
 int main(int argc, char** argv) {
-  const std::size_t n = argc > 1 ? std::size_t(std::atoll(argv[1])) : 10'000'000;
+  const long long requested = argc > 1 ? std::atoll(argv[1]) : 10'000'000;
+  if (requested <= 0) {
+    std::fprintf(stderr, "usage: ob_bench [num_ops=10000000] [cpu_to_pin]\n");
+    return 2;
+  }
+  const std::size_t n = std::size_t(requested);
   if (argc > 2) {
 #if defined(__linux__)
     cpu_set_t set;

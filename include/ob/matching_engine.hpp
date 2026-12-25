@@ -136,7 +136,8 @@ class MatchingEngine {
     else if (!(o = id ? index_.find(id, owner) : nullptr)) why = Reason::UnknownOrder;
     else if (new_qty == 0 || new_qty > cfg_.max_order_qty) why = Reason::InvalidQty;
     else if (!in_range(new_price)) why = Reason::InvalidPrice;
-    else if (o->post_only && session_ == SessionState::Open && would_cross(o->side, new_price))
+    else if (new_qty > o->cum && o->post_only && session_ == SessionState::Open &&
+             would_cross(o->side, new_price))
       why = Reason::PostOnlyWouldCross;
     if (why != Reason::Ok) [[unlikely]] {
       listener_.on_reject(id, owner, Command::Modify, why);
@@ -209,11 +210,16 @@ class MatchingEngine {
       fn(price_of(i), bs.levels[i].total, bs.levels[i].count);
   }
 
-  // fn(const Order&), in time priority.
+  // fn(const Order&), in time priority. Outside a listener callback, fn may
+  // cancel the order it is given (mass cancel), but no other.
   template <class Fn>
   void for_each_order_at(Side s, Price p, Fn&& fn) const {
     if (!in_range(p)) return;
-    for (const Order* o = side(s).levels[idx(p)].head; o; o = o->next) fn(*o);
+    for (const Order* o = side(s).levels[idx(p)].head; o;) {
+      const Order* following = o->next;  // fn may release o
+      fn(*o);
+      o = following;
+    }
   }
 
   // Full O(levels + orders) structural audit. Returns an empty string if the
@@ -225,11 +231,9 @@ class MatchingEngine {
       std::size_t expect_best = npos;
       for (std::size_t i = 0; i < bs.levels.size(); ++i) {
         const Level& lv = bs.levels[i];
-        const std::string where =
-            std::string(to_string(s)) + " level " + std::to_string(price_of(i)) + ": ";
-        if (bs.occupied.test(i) != (lv.count != 0)) return where + "bitmap/count mismatch";
+        if (bs.occupied.test(i) != (lv.count != 0)) return where(s, i) + "bitmap/count mismatch";
         if (lv.count == 0) {
-          if (lv.head || lv.tail || lv.total) return where + "empty level has residue";
+          if (lv.head || lv.tail || lv.total) return where(s, i) + "empty level has residue";
           continue;
         }
         if (s == Side::Buy || expect_best == npos) expect_best = i;
@@ -237,22 +241,22 @@ class MatchingEngine {
         std::uint32_t count = 0;
         const Order* prev = nullptr;
         for (const Order* o = lv.head; o; prev = o, o = o->next) {
-          if (o->prev != prev) return where + "broken prev link";
-          if (o->side != s || o->price != price_of(i)) return where + "order on wrong level";
+          if (o->prev != prev) return where(s, i) + "broken prev link";
+          if (o->side != s || o->price != price_of(i)) return where(s, i) + "order on wrong level";
           if (o->state != OrderState::Active && o->state != OrderState::PartiallyFilled)
-            return where + "resting order in state " + std::string(to_string(o->state));
-          if (o->leaves == 0 || o->leaves > cfg_.max_order_qty) return where + "resting leaves out of range";
+            return where(s, i) + "resting order in state " + std::string(to_string(o->state));
+          if (o->leaves == 0 || o->leaves > cfg_.max_order_qty) return where(s, i) + "resting leaves out of range";
           if ((o->state == OrderState::PartiallyFilled) != (o->cum != 0))
-            return where + "state disagrees with fill history";
+            return where(s, i) + "state disagrees with fill history";
           if (o->type != OrderType::Limit || o->tif == TimeInForce::IOC || o->tif == TimeInForce::FOK)
-            return where + "non-restable order resting";
-          if (index_.find(o->id, o->owner) != o) return where + "order missing from index";
+            return where(s, i) + "non-restable order resting";
+          if (index_.find(o->id, o->owner) != o) return where(s, i) + "order missing from index";
           total += o->leaves;
-          if (++count > lv.count) return where + "list longer than count";
+          if (++count > lv.count) return where(s, i) + "list longer than count";
         }
-        if (prev != lv.tail) return where + "tail mismatch";
-        if (count != lv.count) return where + "count mismatch";
-        if (total != lv.total) return where + "total mismatch";
+        if (prev != lv.tail) return where(s, i) + "tail mismatch";
+        if (count != lv.count) return where(s, i) + "count mismatch";
+        if (total != lv.total) return where(s, i) + "total mismatch";
         seen += count;
       }
       if (bs.best != expect_best) return std::string(to_string(s)) + ": stale best level";
@@ -307,7 +311,7 @@ class MatchingEngine {
       throw std::invalid_argument("price ladder wider than 2^24 ticks");
     if (c.max_orders == 0 || c.max_order_qty == 0)
       throw std::invalid_argument("max_orders and max_order_qty must be > 0");
-    if (c.max_order_qty > (std::uint64_t{1} << 63) / c.max_orders)
+    if (c.max_order_qty > ((std::uint64_t{1} << 63) - 1) / c.max_orders)
       throw std::invalid_argument("max_orders * max_order_qty must stay below 2^63");
     if (c.market_collar_ticks < 0 || std::uint64_t(c.market_collar_ticks) > kMaxLevels)
       throw std::invalid_argument("market_collar_ticks must be in [0, 2^24]");
@@ -323,6 +327,11 @@ class MatchingEngine {
 
   BookSide& side(Side s) noexcept { return s == Side::Buy ? bids_ : asks_; }
   const BookSide& side(Side s) const noexcept { return s == Side::Buy ? bids_ : asks_; }
+
+  // Prefix for check_invariants() messages.
+  std::string where(Side s, std::size_t i) const {
+    return std::string(to_string(s)) + " level " + std::to_string(price_of(i)) + ": ";
+  }
 
   bool in_range(Price p) const noexcept { return p >= cfg_.min_price && p <= cfg_.max_price; }
   std::size_t idx(Price p) const noexcept { return std::size_t(p - cfg_.min_price); }
@@ -358,17 +367,17 @@ class MatchingEngine {
     if (o.id == 0) return Reason::InvalidId;
     if (o.leaves == 0 || o.leaves > cfg_.max_order_qty) return Reason::InvalidQty;
     if (o.type == OrderType::Limit && !in_range(o.price)) return Reason::InvalidPrice;
+    if (!is_valid(o.side) || !is_valid(o.type) || !is_valid(o.tif)) return Reason::InvalidFlags;
     if (o.post_only && immediate(o)) return Reason::InvalidFlags;
     if (session_ == SessionState::PreOpen && immediate(o)) return Reason::NotAllowedInAuction;
     if (index_.find(o.id, o.owner)) return Reason::DuplicateId;
-    // Only an order that will come to rest needs a slot. IOC/FOK/market orders
-    // never do, and on a full book a limit order is still accepted if it is
-    // certain to fill completely (rare path), so liquidity can always be taken.
-    if (!immediate(o) && pool_.full() &&
-        !(session_ == SessionState::Open && fok_fillable(o, o.price)))
-      return Reason::BookFull;
-    if (o.post_only && session_ == SessionState::Open && would_cross(o.side, o.price))
-      return Reason::PostOnlyWouldCross;
+    // Only an order that comes to rest needs a slot. IOC/FOK/market orders never
+    // do, and neither does a limit order that crosses: it either fills, is
+    // stopped by STP, or rests a remainder after consuming at least one whole
+    // resting order, whose slot it then takes. So O(1) suffices on a full book.
+    const auto takes = [&] { return session_ == SessionState::Open && would_cross(o.side, o.price); };
+    if (pool_.full() && !immediate(o) && !takes()) [[unlikely]] return Reason::BookFull;
+    if (o.post_only && takes()) return Reason::PostOnlyWouldCross;
     return Reason::Ok;
   }
 
@@ -399,13 +408,15 @@ class MatchingEngine {
     const bool buy = s == Side::Buy;
     const BookSide& opp = side(opposite(s));
     if (cfg_.market_collar_ticks == 0 || opp.best == npos) return buy ? cfg_.max_price : cfg_.min_price;
-    const Price touch = price_of(opp.best);
-    return buy ? std::min(cfg_.max_price, touch + cfg_.market_collar_ticks)
-               : std::max(cfg_.min_price, touch - cfg_.market_collar_ticks);
+    // Compare distances (bounded by the ladder span) rather than prices, since
+    // touch +/- collar could overflow on a ladder near the ends of Price.
+    const Price touch = price_of(opp.best), collar = cfg_.market_collar_ticks;
+    if (buy) return cfg_.max_price - touch <= collar ? cfg_.max_price : touch + collar;
+    return touch - cfg_.min_price <= collar ? cfg_.min_price : touch - collar;
   }
 
   // Copy into a pool slot and queue at the back of its level. A slot is
-  // guaranteed: validate_new checked capacity, and matching only frees slots.
+  // guaranteed: validate_new checked that one is free or that matching frees one.
   void rest(const Order& src) noexcept {
     Order* o = pool_.acquire();
     *o = src;
@@ -484,8 +495,11 @@ class MatchingEngine {
   // Only if enough liquidity exists, and STP applies, does pass 2 walk the
   // individual orders that would be consumed, looking for one of the owner's
   // own. A rejected FOK therefore never costs more than the orders a
-  // successful one would have filled.
-  bool fok_fillable(const Order& t, Price limit) const noexcept {
+  // successful one would have filled, but unlike a fill it consumes nothing, so
+  // an owner with an order deep in the queue can repeat it: that is O(orders
+  // ahead of it), to be rate-limited upstream.
+  // Kept out of line: inlining this rare scan into submit() cost ~15% throughput.
+  [[gnu::noinline]] bool fok_fillable(const Order& t, Price limit) const noexcept {
     const Side os = opposite(t.side);
     const BookSide& opp = side(os);
     Qty need = t.leaves;
